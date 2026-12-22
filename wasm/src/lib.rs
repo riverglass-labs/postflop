@@ -428,7 +428,11 @@ impl SolutionHandle {
                     let edge = self.game.chance_outcome(n, k as usize);
                     let map = edge.parent_of_child[player as usize];
                     let weight = if with_chance_weight { edge.weight } else { 1.0 };
-                    cur = map.iter().map(|&p| cur[p as usize] * weight).collect();
+                    let scale = self.game.chance_scale(n, player).filter(|_| with_chance_weight);
+                    cur = map
+                        .iter()
+                        .map(|&p| cur[p as usize] * weight * scale.map_or(1.0, |s| s[p as usize]))
+                        .collect();
                 }
             }
         }

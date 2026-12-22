@@ -923,8 +923,18 @@ impl<G: Game + Sync> Cfr<'_, G> {
                         for (t, &p) in map_h.iter().enumerate() {
                             sc.buf[ch + t] = parent[h_off + p as usize];
                         }
-                        for (t, &p) in map_o.iter().enumerate() {
-                            sc.buf[co + t] = parent[o_off + p as usize] * edge.weight;
+                        match g.chance_scale(node, 1 - hero) {
+                            Some(scale) => {
+                                for (t, &p) in map_o.iter().enumerate() {
+                                    sc.buf[co + t] =
+                                        parent[o_off + p as usize] * edge.weight * scale[p as usize];
+                                }
+                            }
+                            None => {
+                                for (t, &p) in map_o.iter().enumerate() {
+                                    sc.buf[co + t] = parent[o_off + p as usize] * edge.weight;
+                                }
+                            }
                         }
                         let mut ctx = Cfr {
                             game: g,
@@ -951,6 +961,11 @@ impl<G: Game + Sync> Cfr<'_, G> {
                         self.scratch.buf[out + p as usize] += vals[t];
                     }
                 }
+                if let Some(scale) = g.chance_scale(node, hero) {
+                    for (v, s) in self.scratch.buf[out..out + hn].iter_mut().zip(scale) {
+                        *v *= s;
+                    }
+                }
             }
             NodeInfo::Chance { num_outcomes } => {
                 self.scratch.zero(out, hn);
@@ -966,15 +981,31 @@ impl<G: Game + Sync> Cfr<'_, G> {
                     for (t, &p) in map_h.iter().enumerate() {
                         self.scratch.buf[ch + t] = self.scratch.buf[h_off + p as usize];
                     }
-                    for (t, &p) in map_o.iter().enumerate() {
-                        self.scratch.buf[co + t] =
-                            self.scratch.buf[o_off + p as usize] * edge.weight;
+                    match g.chance_scale(node, 1 - hero) {
+                        Some(scale) => {
+                            for (t, &p) in map_o.iter().enumerate() {
+                                self.scratch.buf[co + t] = self.scratch.buf[o_off + p as usize]
+                                    * edge.weight
+                                    * scale[p as usize];
+                            }
+                        }
+                        None => {
+                            for (t, &p) in map_o.iter().enumerate() {
+                                self.scratch.buf[co + t] =
+                                    self.scratch.buf[o_off + p as usize] * edge.weight;
+                            }
+                        }
                     }
                     self.walk(edge.child, hero, ch, chn, co, con, cout);
                     for (t, &p) in map_h.iter().enumerate() {
                         self.scratch.buf[out + p as usize] += self.scratch.buf[cout + t];
                     }
                     self.scratch.top = save;
+                }
+                if let Some(scale) = g.chance_scale(node, hero) {
+                    for (v, s) in self.scratch.buf[out..out + hn].iter_mut().zip(scale) {
+                        *v *= s;
+                    }
                 }
             }
             NodeInfo::Decision { player, num_actions } if player == hero => {

@@ -331,6 +331,19 @@ quantization floor, and the config's `turn_chance_sampling` flag is
 **refused** by the CLI until an exact-labeled sampling mode exists — the
 solver never silently approximates.
 
+One approximation can be asked for by name. `river_cards = N` (5 to 47) deals
+only `N` river cards after each turn card on lines where betting continues;
+a run-out after an all-in is still dealt in full. The kept cards are spread
+over the ranks and suits and rotate with the turn card, so from one flop every
+river card is dealt after about `N` in 48 of the turn cards and no rank is
+left out. Each kept card weighs `1/N` and each hand carries a factor for the
+kept cards it holds, so a pair of hands keeps one unit of weight through the
+deal (at most 4% less when both hold kept cards at `N = 12`). It is for a
+flop or turn solve whose river strategy is not used, such as a live flop
+solve that is followed by a fresh turn solve: the solve is an equilibrium of
+the thinned game, and its exploitability is measured inside that game. The
+`solve` command refuses it; a `research` request accepts it.
+
 ## Measured performance
 
 All numbers measured on a 24-logical-core Windows machine (see the benchmark
