@@ -395,7 +395,8 @@ impl NlheGame {
                     // So the weight is `1/k` and each hand carries the factor
                     // `k / (k - b_hand)` (`thinned_scale`, applied through
                     // `Game::chance_scale`): the product is exact whenever one of the two
-                    // hands holds none of the kept cards and at most 4% short otherwise.
+                    // hands holds none of the kept cards. When both block kept cards,
+                    // the shortfall is at most 4% with 12 cards, and larger for smaller k.
                     let unseen = NUM_CARDS - board_masks[b as usize].1.len();
                     let weight = if outcomes.len() == unseen {
                         1.0 / (outcomes.len() - 4) as f32
@@ -474,7 +475,12 @@ impl NlheGame {
 
         // --- chance maps, one group per board that is ever dealt from --------------
         let mut maps: HashMap<u32, Vec<CardMap>> = HashMap::new();
-        for c in &chance {
+        // A sampled line and an all-in runout can share the same parent board.
+        // Build maps from full deals first. Where every line is sampled, all
+        // lines keep the same cards, so one sampled deal still suffices.
+        let full = chance.iter().filter(|c| c.scale == NONE);
+        let sampled = chance.iter().filter(|c| c.scale != NONE);
+        for c in full.chain(sampled) {
             if maps.contains_key(&c.board) {
                 continue;
             }
@@ -1328,6 +1334,36 @@ mod tests {
             starting_pot: 10.0,
             ..SolveConfig::default()
         }
+    }
+
+    #[test]
+    fn sampled_bet_call_and_full_shove_share_complete_river_maps() {
+        // The small OOP bet is visited first. After a check, IP can shove
+        // on the same turn board, so this board needs maps for all 48 rivers.
+        let mut cfg = flop_checkdown_cfg("AA,KQs,76s", "QQ,JTs,A5s");
+        cfg.board = "As Kd 7h 2s".to_string();
+        cfg.effective_stack = 50.0;
+        cfg.starting_pot = 10.0;
+        cfg.river_cards = Some(12);
+        cfg.sizings.oop.turn.bet = Sizings::new(&[25.0], false);
+        cfg.sizings.ip.turn.bet = Sizings::new(&[], true);
+        let g = NlheGame::new(&cfg).expect("builds");
+        let mut counts = Vec::new();
+        for n in 0..g.num_nodes() as u32 {
+            let NodeInfo::Chance { num_outcomes } = g.node(n) else { continue };
+            counts.push(num_outcomes);
+            for k in 0..num_outcomes {
+                let edge = g.chance_outcome(n, k);
+                for player in 0..2u8 {
+                    assert_eq!(
+                        edge.parent_of_child[player as usize].len(),
+                        g.combo_count(edge.child, player)
+                    );
+                }
+            }
+        }
+        counts.sort_unstable();
+        assert_eq!(counts, [12, 12, 48]);
     }
 
     /// A thinned river deal weighs each kept card `1/k` and carries a factor per hand;
