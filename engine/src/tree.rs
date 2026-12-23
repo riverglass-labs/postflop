@@ -225,6 +225,7 @@ impl GameTree {
 
         let mut builder = Builder {
             cfg,
+            root: board.to_vec(),
             nodes: Vec::new(),
         };
         let root = State {
@@ -458,6 +459,8 @@ struct State {
 
 struct Builder<'a> {
     cfg: &'a SolveConfig,
+    /// The board the solve starts from.
+    root: Vec<Card>,
     nodes: Vec<Node>,
 }
 
@@ -667,16 +670,24 @@ impl Builder<'_> {
         }
     }
 
-    /// Deal `next`. Every card not already on the board gets its own subtree.
+    /// Deal `next`. Every card not already on the board gets its own subtree, except
+    /// under [`SolveConfig::river_cards`], which thins a river deal that betting follows.
     fn chance(&mut self, st: State, next: Street, betless: bool) -> u32 {
         let idx = self.push(Self::placeholder(), st.pot, st.stacks, next);
         // ponytail: one subtree per runout card, like every open solver. Collapsing
         // isomorphic runouts is the `iso` module's job, layered on top.
         let mut children = Box::new([NO_CHILD; NUM_CARDS]);
-        for card in 0..NUM_CARDS as u8 {
-            if st.board_mask & cards::card_mask(card) != 0 {
-                continue;
+        let live: Vec<Card> =
+            (0..NUM_CARDS as u8).filter(|&c| st.board_mask & cards::card_mask(c) == 0).collect();
+        let dealt = match self.cfg.river_cards {
+            Some(k) if next == Street::River && !betless => {
+                let board: Vec<Card> =
+                    (0..NUM_CARDS as u8).filter(|&c| st.board_mask & cards::card_mask(c) != 0).collect();
+                spread(&live, k as usize, &board, &self.root)
             }
+            _ => live,
+        };
+        for card in dealt {
             let mut n = st;
             n.board_mask |= cards::card_mask(card);
             n.street = next;
@@ -699,6 +710,67 @@ impl Builder<'_> {
         };
         idx
     }
+}
+
+/// `want` of `live` (ascending), the cards not on `board`: a thinned river deal.
+///
+/// Every pick names a rank and one suit of it. The ranks are spread evenly, so pairing
+/// cards and straight cards keep about their share; where the picks cannot cover every
+/// rank (12 picks over 13 ranks leave one out) the sum of the board's ranks shifts them,
+/// so from one flop the turn cards leave out every rank in turn. The suit of a rank
+/// rotates with the rank and with the board's ranks and suits, so the four turn cards
+/// of one rank keep four different suits of a river rank, and the river is in the turn
+/// card's suit about one time in four whatever its rank. A pick whose card is on the
+/// board moves on to the next rank rather than to another suit of its own. Together:
+/// from one flop, every river card is dealt after about `want / 48` of the turn cards,
+/// and a rank the board holds keeps a share in proportion to its cards that are left.
+///
+/// Suits are counted in the order of what each holds on `root`, the board the solve
+/// starts from (see `suit_order`), never by label where `root` tells its suits apart:
+/// relabelling the suits of such a solve relabels the kept cards the same way.
+/// Deterministic; returns every card when `want` covers them all.
+pub(crate) fn spread(live: &[Card], want: usize, board: &[Card], root: &[Card]) -> Vec<Card> {
+    if want >= live.len() {
+        return live.to_vec();
+    }
+    let mut ranks: Vec<u8> = live.iter().map(|&c| cards::rank(c)).collect();
+    ranks.dedup();
+    let suits = suit_order(root);
+    let place = |suit: u8| suits.iter().position(|&s| s == suit).unwrap_or(0);
+    let shift: usize = board.iter().map(|&c| cards::rank(c) as usize).sum();
+    let turn: usize = shift + board.iter().map(|&c| place(cards::suit(c))).sum::<usize>();
+    let mut taken = vec![false; live.len()];
+    for j in 0..want {
+        let start = ((j as f64 + 0.5) * ranks.len() as f64 / want as f64) as usize + shift;
+        // The rank's own suit first, on this rank and then the following ranks; another
+        // suit only once every rank's own is on the board or taken.
+        'pick: for s in 0..4 {
+            for step in 0..ranks.len() {
+                let rank = ranks[(start + step) % ranks.len()];
+                let card = cards::make_card(rank, suits[(rank as usize + turn + s) % 4]);
+                if let Ok(i) = live.binary_search(&card) {
+                    if !taken[i] {
+                        taken[i] = true;
+                        break 'pick;
+                    }
+                }
+            }
+        }
+    }
+    live.iter().zip(&taken).filter(|&(_, &t)| t).map(|(&c, _)| c).collect()
+}
+
+/// The four suits ordered by the ranks each holds on `root`, most and highest first;
+/// suits that hold the same ranks (as two suits the board does not use) keep their
+/// label order, the one place a suit's label decides anything in `spread`.
+fn suit_order(root: &[Card]) -> [u8; 4] {
+    let mut held = [0u16; 4];
+    for &c in root {
+        held[cards::suit(c) as usize] |= 1 << cards::rank(c);
+    }
+    let mut order = [0u8, 1, 2, 3];
+    order.sort_by_key(|&s| (std::cmp::Reverse(held[s as usize]), s));
+    order
 }
 
 /// Rounds a chip amount to the nearest 0.01.
@@ -817,12 +889,15 @@ mod tests {
                 } => {
                     assert_eq!(*street, node.street);
                     let live = child_for_card.iter().filter(|&&c| c != NO_CHILD).count();
-                    // Only cards already on the board at this node are dead.
-                    assert_eq!(
-                        live,
-                        NUM_CARDS - (street.board_len() - 1),
-                        "node {i}: wrong live card count"
-                    );
+                    let first = child_for_card.iter().find(|&&c| c != NO_CHILD).expect("a card is dealt");
+                    let betting = matches!(t.node(*first).kind, NodeKind::Decision { .. });
+                    // Only cards already on the board at this node are dead; a river
+                    // deal that betting follows is thinned under `river_cards`.
+                    let expected = match cfg.river_cards {
+                        Some(k) if *street == Street::River && betting => k as usize,
+                        _ => NUM_CARDS - (street.board_len() - 1),
+                    };
+                    assert_eq!(live, expected, "node {i}: wrong live card count");
                     assert!(street.board_len() > board_len);
                     for &c in child_for_card.iter().filter(|&&c| c != NO_CHILD) {
                         assert!((c as usize) < t.len(), "node {i}: card child out of range");
@@ -980,6 +1055,165 @@ mod tests {
             vec![ActionLabel::Check, ActionLabel::Bet(7.5)]
         );
         assert_invariants(&t, &cfg);
+    }
+
+    #[test]
+    fn river_cards_thins_the_river_only_where_betting_follows() {
+        // Check-down tree in which OOP may also shove the flop: one line with betting
+        // streets to come and one all-in run-out.
+        let mut cfg = SolveConfig {
+            board: "As Kd 7h".to_string(),
+            oop_range: "random".to_string(),
+            ip_range: "random".to_string(),
+            effective_stack: 10.0,
+            starting_pot: 10.0,
+            river_cards: Some(12),
+            ..SolveConfig::default()
+        };
+        cfg.sizings.oop.flop.bet = Sizings::new(&[], true);
+        let t = tree_of(&cfg);
+        assert_invariants(&t, &cfg);
+
+        let turn_chance = follow(&t, follow(&t, 0, ActionLabel::Check), ActionLabel::Check);
+        let turns = chance_children(&t, turn_chance);
+        assert_eq!(turns.len(), 49, "every turn is dealt");
+        for &turn in &turns {
+            let river_chance = follow(&t, follow(&t, turn, ActionLabel::Check), ActionLabel::Check);
+            assert_eq!(t.node(river_chance).street, Street::River);
+            assert_eq!(chance_children(&t, river_chance).len(), 12);
+        }
+
+        let runout = follow(&t, follow(&t, 0, ActionLabel::AllIn), ActionLabel::Call);
+        let turns = chance_children(&t, runout);
+        assert_eq!(turns.len(), 49);
+        for &turn in &turns {
+            assert_eq!(chance_children(&t, turn).len(), 48, "an all-in run-out is dealt in full");
+        }
+
+        // Without the option the same config builds the full tree.
+        cfg.river_cards = None;
+        let full = tree_of(&cfg);
+        assert_invariants(&full, &cfg);
+        assert!(full.len() > t.len());
+    }
+
+    fn live_after(board: &[Card]) -> Vec<Card> {
+        (0..NUM_CARDS as u8).filter(|c| !board.contains(c)).collect()
+    }
+
+    #[test]
+    fn spread_is_a_balanced_repeatable_subset() {
+        let flop = cards::parse_cards("As Kd 7h").expect("flop");
+        let board = cards::parse_cards("As Kd 7h 2c").expect("board");
+        let live = live_after(&board);
+        assert_eq!(spread(&live, 48, &board, &flop), live);
+        assert_eq!(spread(&live, 60, &board, &flop), live);
+        let kept = spread(&live, 12, &board, &flop);
+        assert_eq!(kept.len(), 12);
+        assert!(kept.windows(2).all(|w| w[0] < w[1]), "ascending, no card twice");
+        assert!(kept.iter().all(|c| live.contains(c)));
+        let mut ranks: Vec<u8> = kept.iter().map(|&c| cards::rank(c)).collect();
+        ranks.dedup();
+        assert_eq!(ranks.len(), 12, "twelve picks cover twelve ranks");
+        for suit in 0..4 {
+            let n = kept.iter().filter(|&&c| cards::suit(c) == suit).count();
+            assert!((2..=4).contains(&n), "suit {suit} has {n} of 12");
+        }
+        assert_eq!(spread(&live, 12, &board, &flop), kept, "repeatable");
+        // The board is a set: the order its cards are named in changes nothing.
+        let (b, f) = (cards::parse_cards("2c 7h As Kd").expect("board"), cards::parse_cards("7h As Kd").expect("flop"));
+        assert_eq!(spread(&live, 12, &b, &f), kept);
+        // A turn solve thins its one river deal the same way, counting suits from its own board.
+        assert_eq!(spread(&live, 12, &board, &board).len(), 12);
+    }
+
+    /// From one flop, the river deals of the 49 turn cards leave nothing out: every
+    /// river card is dealt after about a quarter of the turn cards, so every rank is
+    /// dealt in proportion to its cards that are left, and each rank the flop does not
+    /// hold is the one left out for only a few turn cards. (The first version left the
+    /// same rank out after every turn card: no river was ever an eight on most flops.)
+    #[test]
+    fn the_turn_cards_of_a_flop_share_the_river_cards_evenly() {
+        // dry, paired, straight draws, monotone, trips, a straight flush draw, two-tone
+        for flop in ["As Kd 7h", "8s 8d 3c", "5c 6d 9h", "Qs 8s 3s", "7c 7d 7h", "2c 3c 4c", "Ts Jh Qd", "Ah Kh 2d"] {
+            let flop_cards = cards::parse_cards(flop).expect("flop");
+            let mut left_out = [0usize; 13];
+            let mut dealt = [0usize; NUM_CARDS];
+            let mut same_suit = [0usize; 13];
+            for turn in live_after(&flop_cards) {
+                let board: Vec<Card> = flop_cards.iter().copied().chain([turn]).collect();
+                let live = live_after(&board);
+                let kept = spread(&live, 12, &board, &flop_cards);
+                assert_eq!(kept.len(), 12, "{flop}");
+                for suit in 0..4 {
+                    let n = kept.iter().filter(|&&c| cards::suit(c) == suit).count();
+                    assert!((1..=5).contains(&n), "{flop} + {turn}: suit {suit} has {n} of 12");
+                }
+                for rank in 0..13u8 {
+                    if !kept.iter().any(|&c| cards::rank(c) == rank) {
+                        left_out[rank as usize] += 1;
+                    }
+                }
+                for &c in &kept {
+                    dealt[c as usize] += 1;
+                    if cards::suit(c) == cards::suit(turn) {
+                        same_suit[cards::rank(c) as usize] += 1;
+                    }
+                }
+            }
+            for c in live_after(&flop_cards) {
+                // 49 turn cards, 12 of 48 rivers each: 12.25 if perfectly even.
+                assert!(
+                    (9..=15).contains(&dealt[c as usize]),
+                    "{flop}: card {c} is dealt on the river after {} turn cards",
+                    dealt[c as usize]
+                );
+            }
+            for rank in 0..13u8 {
+                if !flop_cards.iter().any(|&c| cards::rank(c) == rank) {
+                    // About four if perfectly even; a pick displaced by a board card adds a few.
+                    assert!(
+                        left_out[rank as usize] <= 7,
+                        "{flop}: rank {rank} is left out after {} turn cards",
+                        left_out[rank as usize]
+                    );
+                }
+                // The river is in the turn card's suit (a backdoor flush) at about the
+                // full deal's rate for every river rank, not only for some of them.
+                assert!(same_suit[rank as usize] >= 1, "{flop}: rank {rank} never shares the turn's suit");
+            }
+        }
+    }
+
+    /// Where the flop tells its four suits apart (a rainbow flop), renaming the suits
+    /// of the solve renames the kept river cards and nothing else.
+    #[test]
+    fn relabelling_the_suits_relabels_the_kept_rivers() {
+        let flop = cards::parse_cards("As Kd 7h").expect("flop");
+        let relabel = |c: Card, to: &[u8; 4]| cards::make_card(cards::rank(c), to[cards::suit(c) as usize]);
+        let mut perms = Vec::new();
+        for a in 0..4u8 {
+            for b in (0..4u8).filter(|&b| b != a) {
+                for c in (0..4u8).filter(|&c| c != a && c != b) {
+                    perms.push([a, b, c, 6 - a - b - c]);
+                }
+            }
+        }
+        assert_eq!(perms.len(), 24);
+        for turn in live_after(&flop) {
+            let board: Vec<Card> = flop.iter().copied().chain([turn]).collect();
+            let kept = spread(&live_after(&board), 12, &board, &flop);
+            for to in &perms {
+                let moved: Vec<Card> = board.iter().map(|&c| relabel(c, to)).collect();
+                let mut expect: Vec<Card> = kept.iter().map(|&c| relabel(c, to)).collect();
+                expect.sort_unstable();
+                assert_eq!(
+                    spread(&live_after(&moved), 12, &moved, &moved[..3]),
+                    expect,
+                    "turn {turn}, suits to {to:?}"
+                );
+            }
+        }
     }
 
     #[test]

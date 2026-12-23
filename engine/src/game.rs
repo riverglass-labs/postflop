@@ -147,6 +147,19 @@ pub trait Game {
     /// Only called on [`NodeInfo::Chance`] nodes.
     fn chance_outcome(&self, node: u32, outcome: usize) -> ChanceEdge<'_>;
 
+    /// A per-combo factor on top of the outcome weights of chance `node`, for a deal
+    /// whose outcomes do not carry the same total weight for every combo: one entry per
+    /// combo slot of `player` at `node`, or `None` (the default) for no factor.
+    ///
+    /// The value of the node for hero combo `i` against opponent combo `j` is the
+    /// weighted sum over its outcomes times `scale(hero)[i] * scale(opponent)[j]`: the
+    /// opponent's factor is multiplied into its reach on the way down, hero's into the
+    /// summed values on the way up. A thinned card deal uses it to give every pair of
+    /// combos about one unit of mass whichever of the dealt cards the pair holds.
+    fn chance_scale(&self, _node: u32, _player: u8) -> Option<&[f32]> {
+        None
+    }
+
     /// Hero's counterfactual utility at terminal `node`, in chips, one entry per live
     /// hero combo.
     ///

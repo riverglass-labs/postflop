@@ -174,6 +174,14 @@ pub fn run(args: SolveArgs) -> Result<(), String> {
         );
     }
 
+    if cfg.river_cards.is_some() {
+        return Err(
+            "river_cards is set: a thinned river deal is an approximation that only a `research` \
+             request may ask for - refusing to silently approximate"
+                .to_string(),
+        );
+    }
+
     if let Some(n) = args.threads {
         if let Err(e) = rayon::ThreadPoolBuilder::new()
             .num_threads(n)

@@ -208,6 +208,10 @@ impl Rake {
 /// bitmask ([`crate::icm::equity`]), which caps there.
 pub const MAX_SEATS: usize = 32;
 
+/// Bounds of [`SolveConfig::river_cards`].
+pub const MIN_RIVER_CARDS: u32 = 5;
+pub const MAX_RIVER_CARDS: u32 = 47;
+
 /// Largest [`crate::icm::work_estimate`] a [`Tournament`] may cost. Measured on
 /// x86_64-pc-windows-msvc in release: this machine runs roughly 3e7 of those
 /// operations per second, so 1e7 is about a quarter second for the pairwise
@@ -633,6 +637,16 @@ pub struct SolveConfig {
     /// Results are no longer an exact equilibrium of the full tree.
     #[serde(default)]
     pub turn_chance_sampling: bool,
+    /// APPROXIMATE speed mode: after each turn card, deal only this many river cards on
+    /// lines where betting continues, not all of them. The kept cards are spread over
+    /// the ranks with the suits in rotation (see `tree::spread`) and reweighted to the
+    /// full deal's mass, so the result is an equilibrium of the thinned game: earlier
+    /// streets see approximate river values, and exploitability is measured inside the
+    /// thinned game. A run-out after an all-in is always dealt in full. Meant for a
+    /// solve whose river strategy is not used. Default: every card, and a solve without
+    /// it is exactly the solve it always was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub river_cards: Option<u32>,
     /// CFR+/DCFR+ style positive-regret floor: clamp cumulative regret at zero right
     /// after each update, so a negative regret never has to be climbed back out of.
     /// Wired straight through to `DcfrParams::floor_regrets_at_zero`. Off by default,
@@ -674,6 +688,7 @@ impl Default for SolveConfig {
             beta: default_beta(),
             gamma: default_gamma(),
             turn_chance_sampling: false,
+            river_cards: None,
             regret_floor: false,
             rake: Rake::default(),
             sizings: BetSizings::default(),
@@ -732,6 +747,21 @@ impl SolveConfig {
                 "allin_threshold must be in (0, 100], got {}",
                 self.allin_threshold
             ));
+        }
+
+        // Five or more: a pair of hands blocks at most four cards, so every pair keeps a
+        // river it can be dealt. 48 or more is every river of any tree and is refused
+        // so that an exact solve is never spelled as an approximate one.
+        if let Some(k) = self.river_cards {
+            if !(MIN_RIVER_CARDS..=MAX_RIVER_CARDS).contains(&k) {
+                return Err(format!(
+                    "river_cards must be between {MIN_RIVER_CARDS} and {MAX_RIVER_CARDS}, got {k}; \
+                     leave it out to deal every river"
+                ));
+            }
+            if self.starting_street()? == Street::River {
+                return Err("river_cards is set on a river solve, which deals no river".to_string());
+            }
         }
 
         for (path, table) in self.sizings.tables() {
@@ -891,6 +921,31 @@ starting_pot = 10.0
         let out = toml::to_string(&cfg).expect("serialize");
         let again = SolveConfig::from_toml_str(&out).expect("reparse");
         assert_eq!(cfg, again);
+    }
+
+    #[test]
+    fn river_cards_is_bounded_absent_by_default_and_refused_on_a_river_solve() {
+        let mut cfg = SolveConfig::from_toml_str(MINIMAL).expect("parse");
+        assert_eq!(cfg.river_cards, None);
+        // Absent stays absent: an exact solve's config serializes as it always did.
+        assert!(!toml::to_string(&cfg).expect("serialize").contains("river_cards"));
+
+        cfg.board = "As Kd 7h".to_string();
+        cfg.river_cards = Some(12);
+        cfg.validate().expect("12 rivers on a flop solve");
+        let again = SolveConfig::from_toml_str(&toml::to_string(&cfg).expect("serialize")).expect("reparse");
+        assert_eq!(again.river_cards, Some(12));
+
+        for bad in [0, 4, 48, 52] {
+            cfg.river_cards = Some(bad);
+            let err = cfg.validate().unwrap_err();
+            assert!(err.contains("river_cards must be between 5 and 47"), "{bad}: {err}");
+        }
+
+        cfg.river_cards = Some(12);
+        cfg.board = "As Kd 7h 2c 9s".to_string();
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("deals no river"), "{err}");
     }
 
     #[test]

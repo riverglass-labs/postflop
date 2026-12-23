@@ -246,15 +246,22 @@ impl<G: Game, P: StrategyProfile> Br<'_, G, P> {
                     let save = self.scratch.top;
                     let co = self.scratch.alloc(con);
                     let cout = self.scratch.alloc(chn);
+                    let scale = g.chance_scale(node, 1 - hero);
                     for (t, &p) in map_o.iter().enumerate() {
-                        self.scratch.buf[co + t] =
-                            self.scratch.buf[o_off + p as usize] * edge.weight;
+                        self.scratch.buf[co + t] = self.scratch.buf[o_off + p as usize]
+                            * edge.weight
+                            * scale.map_or(1.0, |s| s[p as usize]);
                     }
                     self.walk(edge.child, hero, co, con, cout, chn);
                     for (t, &p) in map_h.iter().enumerate() {
                         self.scratch.buf[out + p as usize] += self.scratch.buf[cout + t];
                     }
                     self.scratch.top = save;
+                }
+                if let Some(scale) = g.chance_scale(node, hero) {
+                    for (v, s) in self.scratch.buf[out..out + hn].iter_mut().zip(scale) {
+                        *v *= s;
+                    }
                 }
             }
             NodeInfo::Decision { player, num_actions } if player == hero => {
