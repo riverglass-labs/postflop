@@ -838,6 +838,10 @@ mod tests {
     /// must return what the table-building entry points return, compared by bit pattern
     /// so that not even the sign of a zero may differ.
     ///
+    /// The table-building entry points are this module's own `fold_ev` and
+    /// `showdown_ev_ranked`, not a copy of an earlier version. That a solve as a whole
+    /// did not move is what the pinned bits in `tests/fingerprint.rs` show.
+    ///
     /// Reach vectors carry exact zeros and negative zeros, the values a pruned or
     /// never-reached combo has; lists run from one hand to the full 1081, so hero hands
     /// with and without a twin both occur.

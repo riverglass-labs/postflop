@@ -25,10 +25,10 @@
 //! # Parallelism
 //!
 //! With the `parallel` feature the walk forks at the outermost chance node on a path
-//! ([`crate::cfr::PAR_MIN_OUTCOMES`] outcomes or more), exactly as the CFR traversal
-//! does: one task per outcome writes its value vector into its own buffer, and the
-//! expansion into the parent's slots runs afterwards on the calling thread in ascending
-//! outcome order. Those are the additions the sequential branch performs, in the same
+//! that is wide enough ([`crate::cfr::PAR_MIN_OUTCOMES`] outcomes or more; a narrower
+//! one above it runs sequentially), exactly as the CFR traversal does: one task per
+//! outcome writes its value vector into its own buffer, and the expansion into the
+//! parent's slots runs afterwards on the calling thread in ascending outcome order. Those are the additions the sequential branch performs, in the same
 //! order, so every value is bit-identical for any thread count. The walk only reads the
 //! game and the profile, so there is no storage to keep disjoint.
 //!
