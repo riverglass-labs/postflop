@@ -56,14 +56,43 @@ fn shares_card(h: Hand, v: Hand) -> bool {
     h.0 == v.0 || h.0 == v.1 || h.1 == v.0 || h.1 == v.1
 }
 
-/// Accumulates total reach, per-card reach and per-combo reach over one side.
-/// Returns the total. O(M).
-fn accumulate(
-    hands: &[Hand],
-    reach: &[f32],
-    by_card: &mut [f64; NUM_CARDS],
-    by_combo: &mut [f64; NUM_COMBOS],
-) -> f64 {
+/// Sentinel in a twin map: the villain does not hold this hero hand.
+pub const NO_TWIN: u32 = u32::MAX;
+
+/// For each hero hand, the index of the identical hand in `villain`, or [`NO_TWIN`].
+///
+/// Depends only on the two hand lists, so the CFR layer builds it once per board and
+/// hands it to [`fold_ev_twin`] / [`showdown_ev_ranked_twin`] on every visit. Those read
+/// the villain reach of hero's exact hand straight out of the reach vector, where
+/// [`fold_ev`] / [`showdown_ev_ranked`] rebuild a 1326-entry table on every call.
+///
+/// `villain` must hold each hand at most once (true of every per-board list the solver
+/// builds); with a repeated hand only the last copy would be found.
+pub fn twin_map(hero: &[Hand], villain: &[Hand]) -> Vec<u32> {
+    let mut at = [NO_TWIN; NUM_COMBOS];
+    for (i, v) in villain.iter().enumerate() {
+        let slot = &mut at[combo_index(v.0, v.1)];
+        debug_assert!(*slot == NO_TWIN, "twin_map: villain holds a hand twice");
+        *slot = i as u32;
+    }
+    hero.iter().map(|h| at[combo_index(h.0, h.1)]).collect()
+}
+
+/// Villain reach of hero's exact hand, through a twin map entry.
+///
+/// `0.0 + w` rather than `w`: the per-combo table this replaces started at `+0.0` and
+/// added `w` once, so the sum keeps even the sign of a zero identical to that path.
+#[inline(always)]
+fn twin_reach(twin: u32, villain_reach: &[f32]) -> f64 {
+    if twin == NO_TWIN {
+        0.0
+    } else {
+        0.0f64 + villain_reach[twin as usize] as f64
+    }
+}
+
+/// Accumulates total reach and per-card reach over one side. Returns the total. O(M).
+fn accumulate(hands: &[Hand], reach: &[f32], by_card: &mut [f64; NUM_CARDS]) -> f64 {
     let mut total = 0.0f64;
     for (h, &w) in hands.iter().zip(reach) {
         debug_assert!(
@@ -74,9 +103,17 @@ fn accumulate(
         total += w;
         by_card[h.0 as usize] += w;
         by_card[h.1 as usize] += w;
-        by_combo[combo_index(h.0, h.1)] += w;
     }
     total
+}
+
+/// Per-combo reach over one side, for the entry points that are handed no twin map.
+fn combo_reach(hands: &[Hand], reach: &[f32]) -> [f64; NUM_COMBOS] {
+    let mut by_combo = [0f64; NUM_COMBOS];
+    for (h, &w) in hands.iter().zip(reach) {
+        by_combo[combo_index(h.0, h.1)] += w as f64;
+    }
+    by_combo
 }
 
 /// Per-hero-combo payoff when the hand ends without a showdown.
@@ -106,15 +143,49 @@ pub fn fold_ev(
     out: &mut [f32],
 ) {
     assert_eq!(villain.len(), villain_reach.len(), "villain/reach length mismatch");
+    let by_combo = combo_reach(villain, villain_reach);
+    fold_ev_core(hero, villain, villain_reach, payoff, out, |_, h| {
+        by_combo[combo_index(h.0, h.1)]
+    });
+}
+
+/// [`fold_ev`] with the hero-to-villain [`twin_map`] precomputed: the same values, bit
+/// for bit, without the per-call 1326-entry table.
+///
+/// # Panics
+/// As [`fold_ev`], and if `twin.len() != hero.len()`.
+pub fn fold_ev_twin(
+    hero: &[Hand],
+    twin: &[u32],
+    villain: &[Hand],
+    villain_reach: &[f32],
+    payoff: f64,
+    out: &mut [f32],
+) {
+    assert_eq!(hero.len(), twin.len(), "twin/hero length mismatch");
+    assert_eq!(villain.len(), villain_reach.len(), "villain/reach length mismatch");
+    fold_ev_core(hero, villain, villain_reach, payoff, out, |i, _| {
+        twin_reach(twin[i], villain_reach)
+    });
+}
+
+#[inline(always)]
+fn fold_ev_core(
+    hero: &[Hand],
+    villain: &[Hand],
+    villain_reach: &[f32],
+    payoff: f64,
+    out: &mut [f32],
+    exact: impl Fn(usize, Hand) -> f64,
+) {
+    assert_eq!(villain.len(), villain_reach.len(), "villain/reach length mismatch");
     assert_eq!(hero.len(), out.len(), "out/hero length mismatch");
 
     let mut by_card = [0f64; NUM_CARDS];
-    let mut by_combo = [0f64; NUM_COMBOS];
-    let total = accumulate(villain, villain_reach, &mut by_card, &mut by_combo);
+    let total = accumulate(villain, villain_reach, &mut by_card);
 
-    for (h, o) in hero.iter().zip(out.iter_mut()) {
-        let live = total - by_card[h.0 as usize] - by_card[h.1 as usize]
-            + by_combo[combo_index(h.0, h.1)];
+    for (i, (h, o)) in hero.iter().zip(out.iter_mut()).enumerate() {
+        let live = total - by_card[h.0 as usize] - by_card[h.1 as usize] + exact(i, *h);
         *o = (payoff * live) as f32;
     }
 }
@@ -207,14 +278,61 @@ pub fn showdown_ev_ranked(
     chop: f64,
     out: &mut [f32],
 ) {
+    assert_eq!(villain.len(), villain_reach.len(), "villain/reach length mismatch");
+    let all_combo = combo_reach(villain, villain_reach);
+    showdown_ev_ranked_core(
+        hero, hero_ranks, villain, villain_ranks, villain_reach, win, lose, chop, out,
+        |_, h| all_combo[combo_index(h.0, h.1)],
+    );
+}
+
+/// [`showdown_ev_ranked`] with the hero-to-villain [`twin_map`] precomputed: the same
+/// values, bit for bit, without the per-call 1326-entry table.
+///
+/// # Panics
+/// As [`showdown_ev_ranked`], and if `twin.len() != hero.len()`.
+#[allow(clippy::too_many_arguments)]
+pub fn showdown_ev_ranked_twin(
+    hero: &[Hand],
+    hero_ranks: &SortedRanks,
+    twin: &[u32],
+    villain: &[Hand],
+    villain_ranks: &SortedRanks,
+    villain_reach: &[f32],
+    win: f64,
+    lose: f64,
+    chop: f64,
+    out: &mut [f32],
+) {
+    assert_eq!(hero.len(), twin.len(), "twin/hero length mismatch");
+    assert_eq!(villain.len(), villain_reach.len(), "villain/reach length mismatch");
+    showdown_ev_ranked_core(
+        hero, hero_ranks, villain, villain_ranks, villain_reach, win, lose, chop, out,
+        |idx, _| twin_reach(twin[idx], villain_reach),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn showdown_ev_ranked_core(
+    hero: &[Hand],
+    hero_ranks: &SortedRanks,
+    villain: &[Hand],
+    villain_ranks: &SortedRanks,
+    villain_reach: &[f32],
+    win: f64,
+    lose: f64,
+    chop: f64,
+    out: &mut [f32],
+    exact_of: impl Fn(usize, Hand) -> f64,
+) {
     assert_eq!(hero.len(), hero_ranks.len(), "hero/ranks length mismatch");
     assert_eq!(hero.len(), out.len(), "out/hero length mismatch");
     assert_eq!(villain.len(), villain_ranks.len(), "villain/ranks length mismatch");
     assert_eq!(villain.len(), villain_reach.len(), "villain/reach length mismatch");
 
     let mut all_card = [0f64; NUM_CARDS];
-    let mut all_combo = [0f64; NUM_COMBOS];
-    let all_total = accumulate(villain, villain_reach, &mut all_card, &mut all_combo);
+    let all_total = accumulate(villain, villain_reach, &mut all_card);
 
     let mut below_card = [0f64; NUM_CARDS];
     let mut below_total = 0f64;
@@ -262,7 +380,7 @@ pub fn showdown_ev_ranked(
             let idx = hero_ranks.order[k] as usize;
             let h = hero[idx];
             let (a, b) = (h.0 as usize, h.1 as usize);
-            let exact = all_combo[combo_index(h.0, h.1)];
+            let exact = exact_of(idx, h);
             let live = all_total - all_card[a] - all_card[b] + exact;
             let beat = below_total - below_card[a] - below_card[b];
             let tie = tie_total - tie_card[a] - tie_card[b] + exact;
@@ -701,6 +819,93 @@ mod tests {
         let mut b = vec![0f32; hero.len()];
         showdown_ev_ranked(&hero, &hr, &villain, &vr, &reach, 2.5, -2.5, 0.0, &mut b);
         assert_eq!(a, b);
+    }
+
+    // -- twin-map entry points --------------------------------------------
+
+    /// `twin_map` finds hero's exact hand wherever it sits in the villain list and
+    /// reports `NO_TWIN` for a hand the villain does not hold.
+    #[test]
+    fn twin_map_points_at_the_identical_hand() {
+        let hero = [hand("AsKs"), hand("2c3c"), hand("7d8d")];
+        let villain = [hand("7d8d"), hand("AsQs"), hand("2c3c")];
+        assert_eq!(twin_map(&hero, &villain), vec![NO_TWIN, 2, 0]);
+        assert_eq!(twin_map(&hero, &[]), vec![NO_TWIN; 3]);
+        assert!(twin_map(&[], &villain).is_empty());
+    }
+
+    /// The twin-map entry points are the ones the solver calls on every leaf visit. They
+    /// must return what the table-building entry points return, compared by bit pattern
+    /// so that not even the sign of a zero may differ.
+    ///
+    /// Reach vectors carry exact zeros and negative zeros, the values a pruned or
+    /// never-reached combo has; lists run from one hand to the full 1081, so hero hands
+    /// with and without a twin both occur.
+    #[test]
+    fn twin_variants_match_bit_for_bit() {
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let mut rng = StdRng::seed_from_u64(0x7717_7717);
+        let (mut with_twin, mut without_twin) = (0usize, 0usize);
+        for case in 0..125 {
+            let size = match case {
+                0..=4 => Some(case + 1),        // tiny
+                115..=119 => Some(400),         // wide, partial overlap
+                120..=124 => Some(1081),        // full: every hero hand has a twin
+                _ => None,                      // random 1..=60
+            };
+            let (board, hero, villain, mut reach) = random_case(&mut rng, size);
+            for w in reach.iter_mut() {
+                match rng.gen_range(0..8) {
+                    0 => *w = 0.0,
+                    1 => *w = -0.0,
+                    _ => {}
+                }
+            }
+            let twin = twin_map(&hero, &villain);
+            assert_eq!(twin.len(), hero.len());
+            for (h, &t) in hero.iter().zip(&twin) {
+                if t == NO_TWIN {
+                    assert!(!villain.contains(h), "case {case}: missed twin");
+                    without_twin += 1;
+                } else {
+                    assert_eq!(villain[t as usize], *h, "case {case}: wrong twin");
+                    with_twin += 1;
+                }
+            }
+
+            let payoff: f64 = rng.gen_range(-1.0..=1.0);
+            let mut table = vec![0f32; hero.len()];
+            fold_ev(&hero, &villain, &reach, payoff, &mut table);
+            let mut twinned = vec![0f32; hero.len()];
+            fold_ev_twin(&hero, &twin, &villain, &reach, payoff, &mut twinned);
+            assert_eq!(bits(&table), bits(&twinned), "fold case {case}");
+
+            let win: f64 = rng.gen_range(0.0..=1.0);
+            let lose: f64 = rng.gen_range(-1.0..=0.0);
+            let chop: f64 = rng.gen_range(-1.0..=1.0);
+            let hr = SortedRanks::new(&board, &hero);
+            let vr = SortedRanks::new(&board, &villain);
+            showdown_ev_ranked(&hero, &hr, &villain, &vr, &reach, win, lose, chop, &mut table);
+            showdown_ev_ranked_twin(
+                &hero, &hr, &twin, &villain, &vr, &reach, win, lose, chop, &mut twinned,
+            );
+            assert_eq!(bits(&table), bits(&twinned), "showdown case {case}");
+        }
+        assert!(
+            with_twin > 5_000 && without_twin > 1_000,
+            "the sweep must cover both kinds of hero hand: {with_twin} with a twin, \
+             {without_twin} without"
+        );
+    }
+
+    /// A twin map built for other lists is a caller bug, not something to read past.
+    #[test]
+    #[should_panic(expected = "twin/hero length mismatch")]
+    fn twin_map_of_the_wrong_length_is_refused() {
+        let hero = [hand("AsKs"), hand("2c3c")];
+        let villain = [hand("7d8d")];
+        let mut out = [0f32; 2];
+        fold_ev_twin(&hero, &[NO_TWIN], &villain, &[1.0], 1.0, &mut out);
     }
 
     #[test]

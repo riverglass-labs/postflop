@@ -154,6 +154,9 @@ struct BoardData {
     indices: [Vec<u32>; 2],
     /// Showdown rankings, present only on a complete 5-card board.
     ranks: [Option<SortedRanks>; 2],
+    /// `twins[p][i]`: where `hands[p][i]` sits in the other player's list, or
+    /// [`terminal::NO_TWIN`]. See [`terminal::twin_map`].
+    twins: [Vec<u32>; 2],
 }
 
 /// `parent_of_child` for one dealt card, per player. Empty when the card is dead.
@@ -442,11 +445,16 @@ impl NlheGame {
                 } else {
                     [None, None]
                 };
+                let twins = [
+                    terminal::twin_map(&hands[0], &hands[1]),
+                    terminal::twin_map(&hands[1], &hands[0]),
+                ];
                 BoardData {
                     board: cards_on_board,
                     hands,
                     indices,
                     ranks,
+                    twins,
                 }
             })
             .collect();
@@ -810,11 +818,12 @@ impl Game for NlheGame {
             Some(f) => {
                 // The folder is awarded nothing; the other player takes the pot.
                 let payoff = if f == hero { t.lose[h] } else { t.win[h] };
-                terminal::fold_ev(&b.hands[h], &b.hands[o], opp_reach, payoff, out);
+                terminal::fold_ev_twin(&b.hands[h], &b.twins[h], &b.hands[o], opp_reach, payoff, out);
             }
-            None => terminal::showdown_ev_ranked(
+            None => terminal::showdown_ev_ranked_twin(
                 &b.hands[h],
                 b.ranks[h].as_ref().expect("showdown on a 5-card board"),
+                &b.twins[h],
                 &b.hands[o],
                 b.ranks[o].as_ref().expect("showdown on a 5-card board"),
                 opp_reach,
