@@ -117,7 +117,10 @@ pub struct ChanceEdge<'a> {
 ///
 /// All slices are indexed by *live combo slot at the node in question*, never by a
 /// global combo id. `player`/`hero` is 0 for OOP, 1 for IP.
-pub trait Game {
+///
+/// `Sync` because both the CFR traversal and the best-response walk hand `&Game` to
+/// several threads at once.
+pub trait Game: Sync {
     /// Index of the root node.
     fn root(&self) -> u32;
 

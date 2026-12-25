@@ -22,6 +22,16 @@
 //! Values are divided by [`crate::game::Game::normalizer`] to come out as chips per
 //! hand rather than chips times total joint range mass.
 //!
+//! # Parallelism
+//!
+//! With the `parallel` feature the walk forks at the outermost chance node on a path
+//! that is wide enough ([`crate::cfr::PAR_MIN_OUTCOMES`] outcomes or more; a narrower
+//! one above it runs sequentially), exactly as the CFR traversal does: one task per
+//! outcome writes its value vector into its own buffer, and the expansion into the
+//! parent's slots runs afterwards on the calling thread in ascending outcome order. Those are the additions the sequential branch performs, in the same
+//! order, so every value is bit-identical for any thread count. The walk only reads the
+//! game and the profile, so there is no storage to keep disjoint.
+//!
 //! In a raked game the two terminal utilities sum to minus the rake instead of zero, so
 //! the sum is offset by the expected rake and no longer bottoms out at 0. Compare it
 //! against the raked game's own floor, or solve rake-free to check convergence.
@@ -72,11 +82,19 @@
 //! lock is generally very exploitable without it, and that gap is the cost of the lock,
 //! not a convergence failure.
 
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
+
+#[cfg(feature = "parallel")]
+use crate::cfr::PAR_MIN_OUTCOMES;
 use crate::cfr::{read_write, Scratch};
 use crate::game::{Game, NodeInfo};
 
 /// Read access to one fixed strategy profile — typically a solver's average strategy.
-pub trait StrategyProfile {
+///
+/// `Sync` because the best-response walk reads one profile from several threads at once
+/// (see the module docs on parallelism).
+pub trait StrategyProfile: Sync {
     /// Writes the acting player's action probabilities at decision node `node` into
     /// `out`, action-major (`out[a * combo_count + i]`), length
     /// `num_actions * combo_count(node, acting_player)`. Each combo's entries must sum
@@ -167,7 +185,7 @@ pub fn subtree_values<G: Game, P: StrategyProfile>(
     debug_assert_eq!(out.len(), game.combo_count(node, hero));
     let (on, hn) = (opp_reach.len(), out.len());
 
-    let mut br = Br { game, profile, scratch: Scratch::new(), maximize };
+    let mut br = Br { game, profile, scratch: Scratch::new(), maximize, fork: true };
     let o_off = br.scratch.alloc(on);
     let v_off = br.scratch.alloc(hn);
     br.scratch.buf[o_off..o_off + on].copy_from_slice(opp_reach);
@@ -201,6 +219,12 @@ struct Br<'a, G: Game, P: StrategyProfile> {
     profile: &'a P,
     scratch: Scratch,
     maximize: bool,
+    /// Whether this context may still fork at a chance node: true on the calling thread,
+    /// false inside a task, so there is exactly one fork level.
+    ///
+    /// Only the `parallel` feature reads it; without rayon every walk is sequential.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    fork: bool,
 }
 
 impl<G: Game, P: StrategyProfile> Br<'_, G, P> {
@@ -235,6 +259,57 @@ impl<G: Game, P: StrategyProfile> Br<'_, G, P> {
             NodeInfo::Terminal => {
                 let (r, w) = read_write(&mut self.scratch.buf, o_off, on, out, hn);
                 g.terminal_utility(node, hero, r, w);
+            }
+            #[cfg(feature = "parallel")]
+            NodeInfo::Chance { num_outcomes } if self.fork && num_outcomes >= PAR_MIN_OUTCOMES => {
+                // PARALLEL MAP: one task per outcome, each with its own arena. `map_init`
+                // keeps one arena per rayon worker alive across the outcomes it takes.
+                let (profile, maximize) = (self.profile, self.maximize);
+                let parent: &[f32] = &self.scratch.buf;
+                let scale = g.chance_scale(node, 1 - hero);
+                let results: Vec<Vec<f32>> = (0..num_outcomes)
+                    .into_par_iter()
+                    .map_init(Scratch::new, |sc, k| {
+                        let edge = g.chance_outcome(node, k);
+                        let map_h = edge.parent_of_child[hero as usize];
+                        let map_o = edge.parent_of_child[(1 - hero) as usize];
+                        let (chn, con) = (map_h.len(), map_o.len());
+                        let mut ctx = Br {
+                            game: g,
+                            profile,
+                            scratch: std::mem::replace(sc, Scratch::new()),
+                            maximize,
+                            fork: false,
+                        };
+                        ctx.scratch.top = 0;
+                        let co = ctx.scratch.alloc(con);
+                        let cout = ctx.scratch.alloc(chn);
+                        for (t, &p) in map_o.iter().enumerate() {
+                            ctx.scratch.buf[co + t] = parent[o_off + p as usize]
+                                * edge.weight
+                                * scale.map_or(1.0, |s| s[p as usize]);
+                        }
+                        ctx.walk(edge.child, hero, co, con, cout, chn);
+                        let vals = ctx.scratch.buf[cout..cout + chn].to_vec();
+                        *sc = ctx.scratch;
+                        vals
+                    })
+                    .collect();
+
+                // SEQUENTIAL REDUCE, ascending outcome order: the same additions, in the
+                // same order, as the sequential branch below.
+                self.scratch.zero(out, hn);
+                for (k, vals) in results.iter().enumerate() {
+                    let map_h = g.chance_outcome(node, k).parent_of_child[hero as usize];
+                    for (t, &p) in map_h.iter().enumerate() {
+                        self.scratch.buf[out + p as usize] += vals[t];
+                    }
+                }
+                if let Some(scale) = g.chance_scale(node, hero) {
+                    for (v, s) in self.scratch.buf[out..out + hn].iter_mut().zip(scale) {
+                        *v *= s;
+                    }
+                }
             }
             NodeInfo::Chance { num_outcomes } => {
                 self.scratch.zero(out, hn);
@@ -324,5 +399,105 @@ impl<G: Game, P: StrategyProfile> Br<'_, G, P> {
                 self.scratch.top = base;
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "parallel"))]
+mod tests {
+    use super::*;
+    use crate::cfr::{DcfrParams, Solver};
+    use crate::config::{Sizings, SolveConfig};
+    use crate::nlhe::NlheGame;
+
+    /// The small flop of `cfr`'s and `milestone4`'s tests: Qs Jh 2h, tight ranges, one
+    /// bet size per street, no raises. A real multi-street chance tree at a size a plain
+    /// test run can afford.
+    fn small_flop_cfg() -> SolveConfig {
+        let mut cfg = SolveConfig {
+            board: "Qs Jh 2h".to_string(),
+            oop_range: "88+,AJs+,KQs,AQo+".to_string(),
+            ip_range: "99+,AJs+,AQo+".to_string(),
+            effective_stack: 40.0,
+            starting_pot: 6.0,
+            raise_cap: 0,
+            ..SolveConfig::default()
+        };
+        for p in [0u8, 1] {
+            let s = if p == 0 { &mut cfg.sizings.oop } else { &mut cfg.sizings.ip };
+            s.flop.bet = Sizings::new(&[50.0], false);
+            s.turn.bet = Sizings::new(&[75.0], false);
+            s.river.bet = Sizings::new(&[75.0], false);
+        }
+        cfg
+    }
+
+    /// Hero's root value vector, as bit patterns. `fork: false` is the walk that takes
+    /// the sequential chance branch everywhere, as every walk did before it could fork.
+    fn root_bits<G: Game, P: StrategyProfile>(
+        game: &G,
+        hero: u8,
+        profile: &P,
+        maximize: bool,
+        fork: bool,
+    ) -> Vec<u32> {
+        let root = game.root();
+        let opp_reach = game.root_weights(1 - hero);
+        let (on, hn) = (opp_reach.len(), game.combo_count(root, hero));
+        let mut br = Br { game, profile, scratch: Scratch::new(), maximize, fork };
+        let o_off = br.scratch.alloc(on);
+        let v_off = br.scratch.alloc(hn);
+        br.scratch.buf[o_off..o_off + on].copy_from_slice(opp_reach);
+        br.walk(root, hero, o_off, on, v_off, hn);
+        br.scratch.buf[v_off..v_off + hn].iter().map(|v| v.to_bits()).collect()
+    }
+
+    /// The forked walk maps chance outcomes in parallel and adds them up in ascending
+    /// order on the calling thread, so it must return the sequential walk's values bit
+    /// for bit, whatever the width of the pool. Checked per combo at the root, for both
+    /// players, following the profile and best-responding to it.
+    #[test]
+    fn forked_walk_matches_sequential_for_any_thread_count() {
+        let cfg = small_flop_cfg();
+        let game = NlheGame::new(&cfg).expect("game builds");
+        let forks = (0..game.num_nodes() as u32)
+            .filter(|&n| {
+                matches!(game.node(n), NodeInfo::Chance { num_outcomes }
+                    if num_outcomes >= PAR_MIN_OUTCOMES)
+            })
+            .count();
+        assert!(forks > 0, "the tree must hold a chance node wide enough to fork at");
+
+        // A few iterations in, so the profile is neither uniform nor converged and the
+        // best response differs from following it.
+        let mut solver = Solver::new(game);
+        solver.run(10, &DcfrParams::from_config(&cfg), 0, |_, _, _| {});
+        let game = solver.game();
+        let profile = solver.average();
+
+        for hero in [0u8, 1] {
+            for maximize in [false, true] {
+                let want = root_bits(game, hero, &profile, maximize, false);
+                assert!(want.iter().any(|&b| f32::from_bits(b) != 0.0), "values are all zero");
+                for threads in [1usize, 3, 8] {
+                    let pool = rayon::ThreadPoolBuilder::new()
+                        .num_threads(threads)
+                        .build()
+                        .expect("rayon pool builds");
+                    let got = pool.install(|| {
+                        assert_eq!(rayon::current_num_threads(), threads);
+                        root_bits(game, hero, &profile, maximize, true)
+                    });
+                    assert_eq!(
+                        got, want,
+                        "player {hero}, maximize {maximize}: forked walk at {threads} \
+                         thread(s) differs from the sequential walk"
+                    );
+                }
+            }
+        }
+        println!(
+            "forked best-response walk: {forks} chance nodes wide enough to fork at; \
+             identical to the sequential walk at 1, 3 and 8 threads"
+        );
     }
 }
